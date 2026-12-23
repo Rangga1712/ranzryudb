@@ -1,0 +1,141 @@
+# Jalankan di PC server:
+#   powershell -ExecutionPolicy Bypass -File .\hermes-server.ps1
+$ErrorActionPreference = "Stop"
+$Port = 9120
+
+function Ask($title, $options) {
+    Write-Host "`n$title" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $options.Count; $i++) { Write-Host "  $($i+1)) $($options[$i])" }
+    do { $n = (Read-Host "Pilih") -as [int] } until ($n -ge 1 -and $n -le $options.Count)
+    return $n
+}
+
+function Need($cmd, $wingetId) {
+    if (Get-Command $cmd -ErrorAction SilentlyContinue) { return }
+    Write-Host "Menginstal $wingetId ..." -ForegroundColor Cyan
+    winget install --id $wingetId -e --accept-source-agreements --accept-package-agreements
+    $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+                [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
+        throw "$cmd belum terbaca. Tutup lalu buka PowerShell lagi."
+    }
+}
+
+function Run {
+    & hermes @args
+    if ($LASTEXITCODE -ne 0) { throw "Gagal: hermes $args" }
+}
+
+function ReadSecret($prompt) {
+    $s = Read-Host $prompt -AsSecureString
+    return [System.Net.NetworkCredential]::new("", $s).Password
+}
+
+if (-not (Get-Command hermes -ErrorAction SilentlyContinue)) {
+    throw "Hermes CLI tidak ditemukan di PATH."
+}
+
+$mode = Ask "Pilih jalur akses:" @(
+    "Tailscale (privat, disarankan)",
+    "Cloudflare Quick Tunnel (tanpa akun, URL acak)",
+    "Cloudflare Tunnel domain sendiri (URL tetap)",
+    "ngrok",
+    "LAN / satu Wi-Fi"
+)
+$login = Ask "Pilih cara login ke Hermes:" @(
+    "Akun Nous (di HP pilih Browser)",
+    "Username + password (di HP pilih Password)",
+    "Lewati (sudah pernah diatur)"
+)
+
+Run gateway install
+
+$url = $null
+$tunnel = $null
+switch ($mode) {
+    1 {
+        Need tailscale "Tailscale.Tailscale"
+        tailscale up
+        tailscale serve --bg $Port
+        if ($LASTEXITCODE -ne 0) { throw "tailscale serve gagal." }
+        $dns = (tailscale status --json | ConvertFrom-Json).Self.DNSName.TrimEnd(".")
+        $url = "https://$dns"
+    }
+    2 {
+        Need cloudflared "Cloudflare.cloudflared"
+        $log = Join-Path $env:TEMP "cloudflared-hermes-$PID.log"
+        $tunnel = Start-Process cloudflared -PassThru -WindowStyle Hidden `
+            -ArgumentList "tunnel --url http://127.0.0.1:$Port" `
+            -RedirectStandardError $log
+        foreach ($i in 1..60) {
+            Start-Sleep 1
+            $m = Select-String -Path $log -Pattern "https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com" -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+            if ($m) { $url = $m.Matches[0].Value; break }
+        }
+        if (-not $url) { throw "URL tunnel tidak muncul. Cek log: $log" }
+    }
+    3 {
+        Need cloudflared "Cloudflare.cloudflared"
+        Write-Host "Buat tunnel di dashboard Cloudflare, arahkan hostname ke http://localhost:$Port"
+        if (-not (Get-Service cloudflared -ErrorAction SilentlyContinue)) {
+            $token = ReadSecret "Tempel token tunnel (butuh PowerShell Administrator)"
+            cloudflared service install $token
+            if ($LASTEXITCODE -ne 0) { throw "Gagal memasang service cloudflared." }
+        }
+        $domain = (Read-Host "Hostname kamu (contoh: hermes.domain.com)") -replace "^https?://", ""
+        $url = "https://" + $domain.TrimEnd("/")
+    }
+    4 {
+        Need ngrok "Ngrok.Ngrok"
+        $token = ReadSecret "Authtoken ngrok (Enter jika sudah pernah diisi)"
+        if ($token) { ngrok config add-authtoken $token }
+        $tunnel = Start-Process ngrok -PassThru -WindowStyle Hidden -ArgumentList "http $Port"
+        foreach ($i in 1..30) {
+            Start-Sleep 1
+            try {
+                $t = (Invoke-RestMethod "http://127.0.0.1:4040/api/tunnels").tunnels |
+                     Where-Object { $_.config.addr -match ":$Port$" -and $_.public_url -like "https://*" } |
+                     Select-Object -First 1
+                if ($t) { $url = $t.public_url; break }
+            } catch {}
+        }
+        if (-not $url) { throw "URL ngrok tidak muncul. Coba manual: ngrok http $Port" }
+    }
+    5 {
+        $ip = (Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } |
+               Select-Object -First 1).IPv4Address.IPAddress
+        $url = "http://${ip}:$Port"
+    }
+}
+
+$bind = "127.0.0.1"
+if ($mode -eq 5) { $bind = "0.0.0.0" }
+
+switch ($login) {
+    1 {
+        Run auth add nous
+        if ($mode -eq 5) { Run webapp register --lan }
+        else { Run webapp register --public-url $url }
+    }
+    2 {
+        $user = Read-Host "Username baru"
+        Write-Host "Masukkan password (pakai yang panjang dan unik)."
+        Run webapp password --username $user
+        Run config set webapp.enabled true
+        Run config set webapp.public_url $url
+    }
+    3 {
+        Run config set webapp.enabled true
+        Run config set webapp.public_url $url
+    }
+}
+
+Run webapp --host $bind --port $Port --no-open
+Run gateway restart --detach
+Run webapp --status
+
+Write-Host "`nAddress di Hermes app: $url" -ForegroundColor Green
+if ($tunnel) {
+    Write-Host "Tunnel aktif (PID $($tunnel.Id)). Stop: Stop-Process -Id $($tunnel.Id)"
+}
